@@ -1,0 +1,17 @@
+target/
+build/
+.cache/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.raw
+*.img
+*.qcow2
+*.zst
+*.o
+*.log
+*.pem
+__pycache__/
+*.pyc
+.DS_Store

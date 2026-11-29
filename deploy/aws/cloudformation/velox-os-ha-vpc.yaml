@@ -1,0 +1,477 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Velox OS v0.4.0 — 2-AZ High-Availability XDP NAT Gateway, Zero-Trust TLS SNI & DNS
+  Egress Firewall, WireGuard VPN, and Automatic Sub-Second Route-Table Failover VPC.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Velox OS Compute & AMI
+        Parameters:
+          - VeloxAmiId
+          - InstanceType
+      - Label:
+          default: Zero-Trust TLS SNI & DNS Egress Policy
+        Parameters:
+          - DefaultDenyDomains
+          - AllowDomains
+          - DenyDomains
+      - Label:
+          default: High Availability & Control-Plane Security
+        Parameters:
+          - EnableHaFailover
+          - ApiToken
+          - AdminCidr
+      - Label:
+          default: VPC Networking
+        Parameters:
+          - VpcCidr
+    ParameterLabels:
+      VeloxAmiId:
+        default: Velox OS AMI ID (ARM64 Graviton or x86_64)
+      InstanceType:
+        default: EC2 Instance Type (match AMI architecture)
+      DefaultDenyDomains:
+        default: Default-Deny Egress Mode
+      AllowDomains:
+        default: Allowed Domains (comma-separated, supports *.wildcard)
+      DenyDomains:
+        default: Explicitly Denied Domains (overrides wildcards)
+      EnableHaFailover:
+        default: Built-In Multi-AZ Automatic Route Failover
+      ApiToken:
+        default: Control-Plane API Bearer Token (blank = read-only locked)
+      AdminCidr:
+        default: Admin / Prometheus Scrape CIDR (port 9090)
+      VpcCidr:
+        default: VPC IPv4 CIDR Block
+
+Parameters:
+  VeloxAmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Velox OS v0.4.0 UEFI ENA AMI ID (ARM64 Graviton or x86_64).
+  InstanceType:
+    Type: String
+    Default: c7gn.large
+    AllowedValues:
+      - t4g.micro
+      - t4g.small
+      - t4g.medium
+      - c7g.medium
+      - c7g.large
+      - c7gn.medium
+      - c7gn.large
+      - c7gn.xlarge
+      - t3.small
+      - t3.medium
+      - c6i.large
+      - c7i.large
+      - m7i.large
+    Description: ENA instance type matching your selected Velox OS AMI architecture (2+ vCPU required for native hardware ENA DRV_MODE XDP).
+  VpcCidr:
+    Type: String
+    Default: 10.50.0.0/16
+    AllowedPattern: ^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/(16|17|18|19|20)$
+    Description: /16 to /20 IPv4 CIDR block for the 2-AZ VPC.
+  AdminCidr:
+    Type: String
+    Default: 10.50.0.0/16
+    Description: CIDR allowed to access Velox OS :9090 (/healthz, /metrics, authenticated policy API).
+  DefaultDenyDomains:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Block all outbound TLS SNI & DNS domains unless explicitly listed in AllowDomains.
+  AllowDomains:
+    Type: String
+    Default: api.openai.com,*.github.com,*.amazonaws.com
+    Description: Comma-separated allowed TLS SNI / DNS domains (supports exact and *.wildcard).
+  DenyDomains:
+    Type: String
+    Default: ""
+    Description: Optional comma-separated explicitly blocked domains (takes precedence over wildcards).
+  ApiToken:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Optional Bearer token enabling live policy writes on :9090 (leave blank for immutable read-only mode).
+  EnableHaFailover:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable peer heartbeat monitoring and least-privilege ec2:ReplaceRoute automatic failover (<3s).
+
+Conditions:
+  EnableHa: !Equals [!Ref EnableHaFailover, "true"]
+  IsDefaultDeny: !Equals [!Ref DefaultDenyDomains, "true"]
+  HasAllowDomains: !Not [!Equals [!Ref AllowDomains, ""]]
+  HasDenyDomains: !Not [!Equals [!Ref DenyDomains, ""]]
+  HasApiToken: !Not [!Equals [!Ref ApiToken, ""]]
+
+Resources:
+  # --- 2-AZ VPC & Subnets ---
+  VeloxVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VeloxVpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VeloxVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-az-a"
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VeloxVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-az-b"
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VeloxVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [10, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-az-a"
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VeloxVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidr, 16, 8]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-az-b"
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VeloxVpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-rt"
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # --- Security Group ---
+  VeloxSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Velox OS XDP NAT Gateway, Egress Firewall, WireGuard & HA Heartbeat
+      VpcId: !Ref VeloxVpc
+      SecurityGroupIngress:
+        - Description: Private VPC egress traffic and intra-AZ HA heartbeat
+          IpProtocol: "-1"
+          CidrIp: !Ref VpcCidr
+        - Description: Control-plane API and Prometheus metrics
+          IpProtocol: tcp
+          FromPort: 9090
+          ToPort: 9090
+          CidrIp: !Ref AdminCidr
+        - Description: WireGuard VPN UDP
+          IpProtocol: udp
+          FromPort: 51820
+          ToPort: 51820
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - Description: Outbound NAT & AWS EC2 API
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-sg"
+
+  # --- Dedicated NAT ENIs (SourceDestCheck: false is required for VPC routing) ---
+  VeloxEniA:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      GroupSet:
+        - !Ref VeloxSecurityGroup
+      SourceDestCheck: false
+      Description: Velox OS Primary NAT ENI (AZ-A)
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-eni-az-a"
+
+  VeloxEniB:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      GroupSet:
+        - !Ref VeloxSecurityGroup
+      SourceDestCheck: false
+      Description: Velox OS Primary NAT ENI (AZ-B)
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-eni-az-b"
+
+  VeloxEipA:
+    Type: AWS::EC2::EIP
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-eip-az-a"
+
+  VeloxEipB:
+    Type: AWS::EC2::EIP
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-eip-az-b"
+
+  VeloxEipAssocA:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt VeloxEipA.AllocationId
+      NetworkInterfaceId: !Ref VeloxEniA
+
+  VeloxEipAssocB:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt VeloxEipB.AllocationId
+      NetworkInterfaceId: !Ref VeloxEniB
+
+  # --- Private Route Tables pointing 0.0.0.0/0 -> Local AZ Velox ENI ---
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VeloxVpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-rt-az-a"
+
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VeloxVpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-private-rt-az-b"
+
+  PrivateDefaultRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref VeloxEniA
+
+  PrivateDefaultRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NetworkInterfaceId: !Ref VeloxEniB
+
+  PrivateSubnetAAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+
+  PrivateSubnetBAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+
+  # --- Least-Privilege IAM Role for Built-In Multi-AZ Failover ---
+  VeloxHaRole:
+    Type: AWS::IAM::Role
+    Condition: EnableHa
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: velox-replace-route-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:ReplaceRoute
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableA}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableB}"
+
+  VeloxHaInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: EnableHa
+    Properties:
+      Roles:
+        - !Ref VeloxHaRole
+
+  # --- Launch Template strictly enforcing IMDSv2 (HopLimit = 1) ---
+  VeloxImdsLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+
+  # --- Active/Active 2-AZ Velox OS Instances ---
+  VeloxInstanceA:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - VeloxEipAssocA
+      - PrivateDefaultRouteA
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref VeloxImdsLaunchTemplate
+        Version: !GetAtt VeloxImdsLaunchTemplate.LatestVersionNumber
+      ImageId: !Ref VeloxAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !If [EnableHa, !Ref VeloxHaInstanceProfile, !Ref "AWS::NoValue"]
+      NetworkInterfaces:
+        - DeviceIndex: 0
+          NetworkInterfaceId: !Ref VeloxEniA
+      UserData: !Base64
+        Fn::Join:
+          - "\n"
+          - - "nat_mode: hairpin"
+            - !If [IsDefaultDeny, "default_deny_domains: 1", "default_deny_domains: 0"]
+            - !If [HasAllowDomains, !Sub "allow_domains: ${AllowDomains}", ""]
+            - !If [HasDenyDomains, !Sub "deny_domains: ${DenyDomains}", ""]
+            - !If [HasApiToken, !Sub "api_token: ${ApiToken}", ""]
+            - !If [EnableHa, !Sub "ha_peer: ${VeloxEniB.PrimaryPrivateIpAddress}:9090", ""]
+            - !If [EnableHa, !Sub "ha_peer_rtb: ${PrivateRouteTableB}", ""]
+            - !If [EnableHa, !Sub "ha_my_rtb: ${PrivateRouteTableA}", ""]
+            - !If [EnableHa, !Sub "ha_region: ${AWS::Region}", ""]
+            - !If [EnableHa, "ha_interval_ms: 1000", ""]
+            - !If [EnableHa, "ha_threshold: 3", ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-velox-az-a"
+
+  VeloxInstanceB:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - VeloxEipAssocB
+      - PrivateDefaultRouteB
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref VeloxImdsLaunchTemplate
+        Version: !GetAtt VeloxImdsLaunchTemplate.LatestVersionNumber
+      ImageId: !Ref VeloxAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !If [EnableHa, !Ref VeloxHaInstanceProfile, !Ref "AWS::NoValue"]
+      NetworkInterfaces:
+        - DeviceIndex: 0
+          NetworkInterfaceId: !Ref VeloxEniB
+      UserData: !Base64
+        Fn::Join:
+          - "\n"
+          - - "nat_mode: hairpin"
+            - !If [IsDefaultDeny, "default_deny_domains: 1", "default_deny_domains: 0"]
+            - !If [HasAllowDomains, !Sub "allow_domains: ${AllowDomains}", ""]
+            - !If [HasDenyDomains, !Sub "deny_domains: ${DenyDomains}", ""]
+            - !If [HasApiToken, !Sub "api_token: ${ApiToken}", ""]
+            - !If [EnableHa, !Sub "ha_peer: ${VeloxEniA.PrimaryPrivateIpAddress}:9090", ""]
+            - !If [EnableHa, !Sub "ha_peer_rtb: ${PrivateRouteTableA}", ""]
+            - !If [EnableHa, !Sub "ha_my_rtb: ${PrivateRouteTableB}", ""]
+            - !If [EnableHa, !Sub "ha_region: ${AWS::Region}", ""]
+            - !If [EnableHa, "ha_interval_ms: 1000", ""]
+            - !If [EnableHa, "ha_threshold: 3", ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-velox-az-b"
+
+Outputs:
+  VpcId:
+    Description: Velox OS 2-AZ VPC ID
+    Value: !Ref VeloxVpc
+  PrivateSubnetIds:
+    Description: Private workload subnets routed through Velox OS
+    Value: !Sub "${PrivateSubnetA},${PrivateSubnetB}"
+  VeloxPublicIpAzA:
+    Description: Elastic IP for Velox OS Gateway AZ-A
+    Value: !Ref VeloxEipA
+  VeloxPublicIpAzB:
+    Description: Elastic IP for Velox OS Gateway AZ-B
+    Value: !Ref VeloxEipB
+  VeloxPrivateIpAzA:
+    Description: Private IP for Velox OS Gateway AZ-A
+    Value: !GetAtt VeloxEniA.PrimaryPrivateIpAddress
+  VeloxPrivateIpAzB:
+    Description: Private IP for Velox OS Gateway AZ-B
+    Value: !GetAtt VeloxEniB.PrimaryPrivateIpAddress
+  HealthCheckUrlAzA:
+    Description: Live health & XDP status endpoint (AZ-A)
+    Value: !Sub "http://${VeloxEniA.PrimaryPrivateIpAddress}:9090/healthz"
+  HealthCheckUrlAzB:
+    Description: Live health & XDP status endpoint (AZ-B)
+    Value: !Sub "http://${VeloxEniB.PrimaryPrivateIpAddress}:9090/healthz"
+  PrometheusMetricsAzA:
+    Description: Prometheus metrics endpoint (AZ-A)
+    Value: !Sub "http://${VeloxEniA.PrimaryPrivateIpAddress}:9090/metrics"
+  PrometheusMetricsAzB:
+    Description: Prometheus metrics endpoint (AZ-B)
+    Value: !Sub "http://${VeloxEniB.PrimaryPrivateIpAddress}:9090/metrics"

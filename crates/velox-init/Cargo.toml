@@ -1,0 +1,12 @@
+[package]
+name = "velox-init"
+version = "0.5.0"
+edition = "2021"
+
+[dependencies]
+aya = "0.16"
+libc = "0.2"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+velox-common = { path = "../velox-common", features = ["user"] }
