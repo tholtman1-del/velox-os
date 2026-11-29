@@ -1,3 +1,5 @@
+![Velox OS — Replace AWS NAT Gateway & Network Firewall with 95% Lower Egress Cost](assets/velox-os-banner.jpg)
+
 # Velox OS (v0.5.0)
 
 An immutable, hyper-stripped cloud network appliance OS (**Linux 6.12 LTS + 100% Rust PID 1 + Rust `Aya` eBPF/XDP**) built for **AWS Graviton ARM64** (`t4g`, `c7g`, `c7gn`) and **x86_64** (`c6i`, `c7i`, `m7i`, `t3`) — replacing **AWS NAT Gateway** and **AWS Network Firewall** at up to **95%+ lower monthly cost** with **$0/GB** NAT & firewall data fees.
