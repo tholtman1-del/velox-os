@@ -49,36 +49,28 @@ make sbom
 make benchmark
 ```
 
-## Public AWS Community AMIs (`v0.5.0`, Owner `869390374211`)
+## Quick Deploy on AWS (Pre-Built Images on GitHub Releases)
 
-Launch immediately on AWS without building locally (full details in [deploy/aws/COMMUNITY_AMIS.md](deploy/aws/COMMUNITY_AMIS.md)):
-
-| Region | ARM64 (AWS Graviton — Recommended) | x86_64 (Intel / AMD) |
-| :--- | :--- | :--- |
-| **`us-east-1`** (N. Virginia) | `ami-0db579f001bb8f3aa` | `ami-015e40f9a593346a9` |
-| **`us-west-2`** (Oregon) | `ami-05391d48624bf7564` | `ami-0dfe325a5a75994f6` |
-| **`eu-central-1`** (Frankfurt) | `ami-05296c4a776b2ce28` | `ami-0d8616aa9d875b1e2` |
-| **`eu-north-1`** (Stockholm) | `ami-02bd2a48a8e4a31ab` | `ami-0c38515630c58badd` |
+Pre-built **ARM64 (AWS Graviton)** (`5.4 MB`) and **x86_64** (`5.0 MB`) UEFI disk images are attached to [**GitHub Releases (`v0.5.0`)**](https://github.com/tholtman1-del/velox-os/releases/tag/v0.5.0) — import a private AMI into **any AWS region** in ~1 minute without building locally (full guide & checksums in [deploy/aws/COMMUNITY_AMIS.md](deploy/aws/COMMUNITY_AMIS.md)):
 
 ```bash
-# Deploy a 2-AZ High-Availability VPC (auto-discovers latest Community AMI in your region!)
+# 1. Download & decompress the pre-built ARM64 Graviton UEFI disk (or replace arm64 with x86_64)
+curl -fSL https://github.com/tholtman1-del/velox-os/releases/download/v0.5.0/velox-os-v0.5.0-arm64.raw.gz \
+  | gunzip > velox-arm64.raw
+
+# 2. One-time AWS pre-flight setup (private encrypted S3 staging bucket + vmimport IAM role)
+S3_BUCKET=your-s3-bucket AWS_REGION=us-east-1 ./deploy/aws/setup-vmimport.sh
+
+# 3. Import into your AWS account as a private UEFI ENA IMDSv2 AMI (auto-cleans staging object)
+DISK_IMG=./velox-arm64.raw S3_BUCKET=your-s3-bucket AWS_REGION=us-east-1 ./deploy/aws/publish-ami.sh
+# Or build from source instead (`make all-multiarch`) and run `./deploy/aws/publish-ami.sh` directly.
+
+# 4. Deploy a 2-AZ High-Availability VPC (auto-discovers your imported AMI in the target region)
 cd deploy/aws/terraform
 terraform init
 terraform apply \
   -var="aws_region=us-east-1" \
   -var="api_token=$(openssl rand -hex 24)"
-```
-
-## Build & Publish Your Own Private AMI (Optional)
-
-```bash
-# 1. One-time AWS pre-flight setup (private encrypted S3 staging bucket + vmimport IAM role)
-S3_BUCKET=your-s3-bucket AWS_REGION=us-east-1 ./deploy/aws/setup-vmimport.sh
-
-# 2. Upload 64 MB UEFI raw disk to S3 and register as an AWS UEFI ENA IMDSv2 AMI
-S3_BUCKET=your-s3-bucket AWS_REGION=us-east-1 ./deploy/aws/publish-ami.sh
-# Or publish the x86_64 AMI:
-ARCH=x86_64 S3_BUCKET=your-s3-bucket AWS_REGION=us-east-1 ./deploy/aws/publish-ami.sh
 ```
 
 ### AWS Marketplace Submission Package (`deploy/aws/`)

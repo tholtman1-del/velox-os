@@ -7,19 +7,19 @@ variable "aws_region" {
 variable "velox_ami_id" {
   type        = string
   default     = ""
-  description = "Optional explicit Velox OS AMI ID (leave blank to auto-discover latest Community AMI for var.ami_arch)"
+  description = "Optional explicit Velox OS AMI ID (leave blank to auto-discover your latest imported AMI for var.ami_arch)"
 }
 
 variable "ami_arch" {
   type        = string
   default     = "arm64"
-  description = "Target architecture for automatic Community AMI discovery (arm64 for Graviton or x86_64 for Intel/AMD)"
+  description = "Target architecture for automatic AMI discovery (arm64 for Graviton or x86_64 for Intel/AMD)"
 }
 
 variable "velox_ami_owner" {
   type        = string
-  default     = "869390374211"
-  description = "AWS Account ID owning the Velox OS Community AMIs (or 'self' for your own private build)"
+  default     = "self"
+  description = "AWS Account ID owning the Velox OS AMI ('self' for your imported/built AMI)"
 }
 
 variable "instance_type" {

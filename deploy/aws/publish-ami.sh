@@ -12,12 +12,12 @@ ARCH="${ARCH:-arm64}"
 AWS_REGION="${AWS_REGION:-us-east-1}"
 S3_BUCKET="${S3_BUCKET:?Set S3_BUCKET to an S3 bucket in ${AWS_REGION}}"
 VERSION="${VERSION:-0.5.0}"
-DISK_IMG="${ROOT_DIR}/build/${ARCH}/velox-${ARCH}.raw"
+DISK_IMG="${DISK_IMG:-${ROOT_DIR}/build/${ARCH}/velox-${ARCH}.raw}"
 S3_KEY="velox-os/velox-${ARCH}-v${VERSION}-$(date +%Y%m%d%H%M%S).raw"
 AMI_NAME="${AMI_NAME:-velox-os-v${VERSION}-${ARCH}}"
 
 if [[ ! -f "${DISK_IMG}" ]]; then
-  echo "ERROR: Missing ${DISK_IMG}. Run 'make disk' first." >&2
+  echo "ERROR: Missing ${DISK_IMG}. Download from GitHub Releases or run 'make disk' first." >&2
   exit 1
 fi
 
@@ -51,6 +51,7 @@ while true; do
   sleep 10
 done
 echo "    SnapshotId: ${SNAPSHOT_ID}"
+aws s3 rm "s3://${S3_BUCKET}/${S3_KEY}" --region "${AWS_REGION}" >/dev/null 2>&1 || true
 
 echo "==> [4/4] Registering HVM UEFI ENA-enabled IMDSv2 AMI (${AMI_NAME})..."
 AMI_ID="$(aws ec2 register-image \
